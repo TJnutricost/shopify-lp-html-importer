@@ -21,6 +21,14 @@ if [ -n "$LISTENER" ] && [ "$(lsof -a -p "$LISTENER" -d cwd -Fn | sed -n 's/^n//
   exit 1
 fi
 
+# Streamlit keeps imported modules in memory, so a server started before an update mixes old and new code.
+if [ -n "$LISTENER" ] && [ -n "$(find lp_importer -name '*.py' -newerct "$(LC_ALL=C ps -o lstart= -p "$LISTENER")")" ]; then
+  echo "The importer was updated while it was running, so it needs a restart."
+  echo "Close its other Terminal window (let any import finish first), then double-click this file again."
+  read -r -p "Press Return to close." _
+  exit 1
+fi
+
 if ready; then  # already running from this folder (an earlier double-click): just open it
   echo "The importer is already running. Opening it in your browser."
   open "$URL"
