@@ -1,0 +1,16 @@
+[server]
+# The importer can reach Shopify with the store's credentials: serve this machine only, never the network.
+address = "localhost"
+maxUploadSize = 10  # MB; one HTML file
+
+[theme.light]
+primaryColor = "#2f6fed"
+
+[theme.dark]
+primaryColor = "#5b8cff"
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "viewer"  # hides Streamlit's Deploy button

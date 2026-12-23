@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lp-importer"
+version = "0.1.0"
+description = "Nutricost Landing Page HTML Importer: local tool that turns an HTML file into a Shopify section, page template and page"
+requires-python = ">=3.11"
+dependencies = ["streamlit>=1.69"]
+
+[tool.setuptools]
+packages = ["lp_importer"]
