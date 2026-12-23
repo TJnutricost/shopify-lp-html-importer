@@ -1,8 +1,9 @@
+import base64
 import json
 import re
 import unittest
 
-from lp_importer.convert import MAX_SECTION_BYTES, ConvertError, build, convert, name_errors, size_error, slug
+from lp_importer.convert import MAX_SECTION_BYTES, ConvertError, build, convert, extract_images, name_errors, size_error, slug
 
 DOC = """<!doctype html>
 <html lang="en">
@@ -115,3 +116,68 @@ class Build(unittest.TestCase):
         for size in (MAX_SECTION_BYTES, MAX_SECTION_BYTES + 1):  # the schema counts too
             with self.assertRaises(ConvertError):
                 build("a" * size, **PLAN)
+
+
+def uri(data, kind="png"):
+    return f"data:image/{kind};base64,{base64.b64encode(data).decode()}"
+
+
+BIG = b"\x89PNG" + bytes(range(256)) * 900  # about 307 KB once encoded
+
+
+def restored(markup, assets):
+    """Put the images back: the result must be the original text."""
+    for a in assets:
+        kind = {"svg": "svg+xml", "jpg": "jpeg"}.get(a["filename"].rsplit(".", 1)[1], a["filename"].rsplit(".", 1)[1])
+        markup = markup.replace("https:{{ '%s' | asset_url }}" % a["filename"].removeprefix("assets/"), f"data:image/{kind};base64,{a['base64']}")
+    return markup
+
+
+class ExtractImages(unittest.TestCase):
+    def test_every_kind_of_reference_moves_and_nothing_else_changes(self):
+        html = (f"<style>.a{{background:url({uri(b'css')})}} .b{{color:red}}</style>"
+                f'<source srcset="{uri(b"one", "webp")} 1x, https://x/2.png 2x"><img src=\'{uri(b"two", "jpeg")}\' alt="a  b">'
+                f'<i style="background:url(&quot;{uri(b"inline", "gif")}&quot;)"></i>'
+                f'<img src="{uri(b"<svg/>", "svg+xml")}#part"><script>var i = "{uri(b"js")}"; if (a < b) {{ x() }}</script>\r\n')
+        out, assets = extract_images(html, "sale")
+        self.assertEqual(len(assets), 6)
+        self.assertNotIn("base64", out)
+        self.assertEqual(restored(out, assets), html)
+        self.assertEqual([a["filename"] for a in assets if a["in_script"]], [assets[-1]["filename"]])
+
+    def test_bytes_type_and_name(self):
+        _, (a,) = extract_images(f'<img src="{uri(BIG)}">', "sale")
+        self.assertEqual(base64.b64decode(a["base64"]), BIG)
+        self.assertEqual(a["size"], len(BIG))
+        self.assertRegex(a["filename"], r"^assets/sale-[0-9a-f]{12}\.png$")
+
+    def test_repeated_image_is_stored_once(self):
+        out, assets = extract_images(f'<img src="{uri(b"x")}"><img src="{uri(b"x")}"><img src="{uri(b"y")}">', "s")
+        self.assertEqual((len(assets), out.count("asset_url")), (2, 3))
+
+    def test_other_data_is_left_alone(self):
+        for html in ("data:font/woff2;base64,AAAA", "data:image/svg+xml,%3Csvg%3E", "data:image/png;base64,AAA", "data:image/png;base64,AB==",
+                     "data:image/tiff;base64,AAAA", "metadata:image/png;base64,AAAA"):
+            with self.subTest(html):
+                self.assertEqual(extract_images(html, "s"), (html, []))
+
+    def test_references_still_run_inside_literal_text(self):
+        literal = markup('{{ name }}<img src="' + uri(b"x") + '">')
+        out, (a,) = extract_images(literal, "s")
+        name = a["filename"].removeprefix("assets/")
+        self.assertIn("src=\"{% endraw %}https:{{ '" + name + "' | asset_url }}{% raw %}\">", out)
+        self.assertTrue(out.startswith("{% raw %}{{ name }}") and out.endswith("{% endraw %}"))
+
+    def test_only_oversized_sections_are_changed(self):
+        small = f'<img src="{uri(b"tiny")}">'
+        p = build(small, **PLAN)
+        self.assertEqual(p["assets"], [])
+        self.assertTrue(p["section"]["content"].startswith(small))
+        p = build(f'<p>a</p><img src="{uri(BIG)}">', **PLAN)
+        self.assertEqual(len(p["assets"]), 1)
+        self.assertLess(len(p["section"]["content"]), 1000)
+        self.assertTrue(p["assets"][0]["filename"].startswith("assets/big-game-"))
+
+    def test_limit_applies_after_the_move(self):
+        with self.assertRaisesRegex(ConvertError, "256 KB limit"):
+            build(f'<img src="{uri(BIG)}">' + "a" * (MAX_SECTION_BYTES + 1), **PLAN)

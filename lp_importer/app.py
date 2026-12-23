@@ -1,4 +1,4 @@
-"""Local browser interface (Streamlit). Convert an HTML file, review the three resources, import them.
+"""Local browser interface (Streamlit). Convert an HTML file, review what will be created, import it.
 
 The only write is the confirmed import at the end of the page (importer.py); every other Shopify call is read-only.
 
@@ -12,7 +12,7 @@ import streamlit as st
 
 from lp_importer import shopify
 from lp_importer.connection import find_conflicts, list_layouts, verify
-from lp_importer.convert import ConvertError, build, convert, name_errors, size_error, slug
+from lp_importer.convert import ConvertError, build, convert, extract_images, name_errors, size_error, slug
 from lp_importer.importer import ELIGIBLE_ROLES, SKIPPED, VERIFIED, fingerprint, run_import
 
 S = st.session_state
@@ -110,7 +110,9 @@ if page and "error" in page:
     st.error("This file cannot be imported.")
     st.text(page["error"])
     page = None
-too_big = size_error(page["markup"]) if page else None
+# Images only move out of a section that is over the limit; build() does that once the names are known.
+oversized = page and size_error(page["markup"])
+too_big = oversized and size_error(extract_images(page["markup"], "x")[0])
 if too_big:
     st.error("Import blocked. " + too_big)
     page = None
@@ -130,7 +132,7 @@ else:
                          format_func=theme_label)
 if theme:
     if theme["role"] == "MAIN":
-        st.warning("This is the live theme your customers see. The import only adds two new files to it, and the page stays hidden until you publish it.")
+        st.warning("This is the live theme your customers see. The import only adds new files to it, and the page stays hidden until you publish it.")
     layouts = S.setdefault("layouts", {})
     if theme["id"] not in layouts:
         try:
@@ -169,6 +171,14 @@ except ConvertError as e:  # the schema can push a borderline file over the limi
     st.stop()
 st.text(f"Store: {r['store']} ({r['domain']})\nTheme: {theme_label(theme)}")
 
+if plan["assets"]:
+    st.subheader("Theme images")
+    st.info(f"The section is over Shopify's 256 KB limit, so its {len(plan['assets'])} embedded image(s) become theme files. "
+            "Each keeps its exact original data; only the references in the HTML change.")
+    if any(a["in_script"] for a in plan["assets"]):
+        st.warning("Some of these images are used inside scripts. Check those features after the import.")
+    st.dataframe([{"File": a["filename"], "Size (bytes)": a["size"]} for a in plan["assets"]], hide_index=True)
+
 for n, (kind, lang, label) in enumerate((("section", "html", "Liquid section"), ("template", "json", "Page template")), 1):
     content, filename = plan[kind]["content"], plan[kind]["filename"]
     st.subheader(f"{n}. {label}")
@@ -184,7 +194,7 @@ st.text(f"/pages/{plan['page']['handle']} | Draft (hidden)")
 st.code(json.dumps(plan["page"], indent=2, ensure_ascii=False), language="json")
 
 st.subheader("Conflicts")
-target = (theme["id"], names["section"], names["template"], names["handle"])
+target = (theme["id"], names["section"], names["template"], names["handle"], tuple(a["filename"] for a in plan["assets"]))
 if st.button("Check for conflicts (read-only)"):
     S.pop("conflicts", None)
     try:
@@ -200,7 +210,7 @@ elif checked[1]:
     for c in checked[1]:
         st.text("• " + c)
 else:
-    st.success("No conflicts: none of the three resources exists yet.")
+    st.success("No conflicts: none of these resources exists yet.")
 
 st.header("5. Import")
 destination = {"domain": r["domain"], "theme": theme["id"], "role": theme["role"], "layout": layout}
@@ -209,16 +219,17 @@ done = S.get("result")
 if done and done[0] == code:  # also stops a double click from importing twice
     report = done[1]
     if all(row["status"] == VERIFIED for row in report):
-        st.success("Import complete. All three resources were created and verified.")
+        st.success("Import complete. Everything was created and verified.")
     else:
         st.error("The import stopped early. Nothing was retried or removed. This is what is in the store:")
     for row in report:
         icon = {VERIFIED: "✅", SKIPPED: "➖"}.get(row["status"], "❌")
         st.text(f"{icon} {row['name']}: {row['status']}" + (f" ({row['detail']})" if row["detail"] else ""))
 else:
-    st.text(f"Creates the section and template on: {theme_label(theme)}\nCreates the page as a draft.")
+    images = f"{len(plan['assets'])} image(s), " if plan["assets"] else ""
+    st.text(f"Creates {images}the section and the template on: {theme_label(theme)}\nCreates the page as a draft.")
     # The key holds the fingerprint, so any change to the import clears the confirmation.
-    sure = st.checkbox("I reviewed the three resources and want to create them "
+    sure = st.checkbox("I reviewed the resources above and want to create them "
                        + ("on the LIVE theme" if theme["role"] == "MAIN" else "in Shopify"), key=f"sure:{code}")
     if st.button("Import to Shopify", type="primary", disabled=not sure):
         try:

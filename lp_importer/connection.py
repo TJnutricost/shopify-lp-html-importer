@@ -58,7 +58,7 @@ LAYOUTS_QUERY = """query Layouts($theme: ID!) {
 }"""
 
 CONFLICTS_QUERY = """query Conflicts($theme: ID!, $files: [String!]!, $handle: String!) {
-  theme(id: $theme) { files(first: 10, filenames: $files) { nodes { filename } userErrors { code filename } } }
+  theme(id: $theme) { files(first: 50, filenames: $files) { nodes { filename } userErrors { code filename } } }
   pages(first: 10, query: $handle) { nodes { id title handle } }
 }"""
 
@@ -79,11 +79,13 @@ def list_layouts(client, theme_id):
     return sorted(n.removeprefix("layout/").removesuffix(".liquid") for n in names if n.endswith(".liquid"))
 
 
-def find_conflicts(client, theme_id, section, template, handle):
+def find_conflicts(client, theme_id, section, template, handle, assets=()):
     """Existing resources the import would collide with, as readable lines. Read-only."""
-    data = client.graphql(CONFLICTS_QUERY, {
-        "theme": theme_id, "handle": f'handle:"{handle}"',
-        "files": [f"sections/{section}.liquid", f"sections/{section}.json",
-                  f"templates/page.{template}.json", f"templates/page.{template}.liquid"]})
-    return [f"Theme file already exists: {n}" for n in _filenames(data)] + [
+    files = [f"sections/{section}.liquid", f"sections/{section}.json",
+             f"templates/page.{template}.json", f"templates/page.{template}.liquid", *assets]
+    taken = []
+    for i in range(0, len(files), 50):  # Shopify looks up at most 50 names at once
+        data = client.graphql(CONFLICTS_QUERY, {"theme": theme_id, "handle": f'handle:"{handle}"', "files": files[i:i + 50]})
+        taken += _filenames(data)
+    return [f"Theme file already exists: {n}" for n in taken] + [
         f"Page already exists: {p['title']} (/pages/{p['handle']})" for p in data["pages"]["nodes"] if p["handle"] == handle]

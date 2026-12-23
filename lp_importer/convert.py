@@ -3,6 +3,9 @@
 Conversion rules (from real Nutricost landing pages): a section renders inside the theme's own <body>, so the document shell
 (doctype, <html>, <head>, <body> tags) and head-only tags (<title>, <meta>, <base>) are removed. Everything else is kept byte for byte.
 """
+import base64
+import binascii
+import hashlib
 import json
 import re
 import unicodedata
@@ -12,6 +15,9 @@ MAX_SECTION_BYTES = 256_000  # Shopify's limit is "256 KB" without saying KB or 
 SECTION_ID = "main"  # letters and digits only
 HEAD_TAGS = {"title", "meta", "link", "style", "script", "base", "noscript", "template"}
 URL_ATTRS = ("src", "href", "srcset", "poster", "action", "data", "xlink:href")
+IMAGE_TYPES = {"png": "png", "jpeg": "jpg", "jpg": "jpg", "gif": "gif", "webp": "webp", "avif": "avif", "svg+xml": "svg"}
+EMBEDDED_IMAGE = re.compile(r"(?<![\w{])data:image/([a-z+]+)(?:;[\w.=-]+)*;base64,([A-Za-z0-9+/]+={0,2})", re.I)
+RAW, ENDRAW = "{% raw %}", "{% endraw %}"
 LINK_TAGS = {"a", "area", "form"}  # root-relative URLs are fine here: they point at store pages
 
 
@@ -161,7 +167,7 @@ def convert(data):
     if scan.removed:
         warnings.append("Head tags the theme layout controls were removed: " + short(scan.removed))
     if re.search(r"\{\{|\{%", markup):
-        markup = "{% raw %}" + markup + "\n{% endraw %}"
+        markup = f"{RAW}{markup}\n{ENDRAW}"
         warnings.append("The file contains {{ or {%. It is kept as literal text and will not run as Liquid.")
     return {"markup": markup, "title": " ".join(scan.title.split()), "warnings": warnings}
 
@@ -183,16 +189,46 @@ def name_errors(section, template, title, handle):
     return errors
 
 
+def extract_images(markup, section):
+    """Move embedded base64 images to theme assets: (markup, [{filename, base64, size, in_script}]). Only the data URIs change, and
+    every image keeps its exact bytes. Anything that is not cleanly encoded stays where it is."""
+    scripts = [m.span() for m in re.finditer(r"<script\b.*?</script>", markup, re.S | re.I)]
+    literal = markup.startswith(RAW)  # convert() only adds this around text that must not run as Liquid
+    assets = {}
+
+    def move(m):
+        kind, data = IMAGE_TYPES.get(m[1].lower()), m[2]
+        try:
+            image = base64.b64decode(data, validate=True)
+        except binascii.Error:
+            return m[0]
+        if not kind or base64.b64encode(image).decode() != data:
+            return m[0]
+        name = f"{section}-{hashlib.sha256(image).hexdigest()[:12]}.{kind}"
+        asset = assets.setdefault(name, {"filename": f"assets/{name}", "base64": data, "size": len(image), "in_script": False})
+        asset["in_script"] |= any(a <= m.start() < b for a, b in scripts)
+        # asset_url starts with "//"; the scheme makes it a complete URL like the one it replaces, which scripts may rely on
+        url = f"https:{{{{ '{name}' | asset_url }}}}"
+        return f"{ENDRAW}{url}{RAW}" if literal else url
+
+    return EMBEDDED_IMAGE.sub(move, markup), list(assets.values())
+
+
 def build(markup, section, template, title, handle, layout):
-    """The three resources exactly as they would be submitted. Raises ConvertError when Shopify would reject the section's size."""
+    """Everything exactly as it would be submitted. Embedded images move to theme assets only when the section is over Shopify's limit.
+    Raises ConvertError when it is still over the limit after that."""
     schema = json.dumps({"name": title.strip()[:25].strip()}, ensure_ascii=False)
     # "%}" or "{%" in a title must not end the schema tag early
     schema = schema.replace("%", "\\u0025")
-    content = f"{markup}\n\n{{% schema %}}\n{schema}\n{{% endschema %}}\n"
-    if too_big := size_error(content):
+    tail = f"\n\n{{% schema %}}\n{schema}\n{{% endschema %}}\n"
+    assets = []
+    if size_error(markup + tail):
+        markup, assets = extract_images(markup, section)
+    if too_big := size_error(markup + tail):
         raise ConvertError(too_big)
     return {
-        "section": {"filename": f"sections/{section}.liquid", "content": content},
+        "assets": assets,
+        "section": {"filename": f"sections/{section}.liquid", "content": markup + tail},
         "template": {"filename": f"templates/page.{template}.json",
                      "content": json.dumps({"layout": layout, "sections": {SECTION_ID: {"type": section, "settings": {}}},
                                             "order": [SECTION_ID]}, indent=2) + "\n"},
@@ -203,8 +239,7 @@ def build(markup, section, template, title, handle, layout):
 
 def size_error(content):
     size = len(content.encode())
-    if size <= MAX_SECTION_BYTES:
-        return None
-    embedded = sum(len(m) for m in re.findall(r"data:[\w/+.;=-]+,[A-Za-z0-9+/=%]+", content))
-    return (f"The section is {size / 1000:,.0f} KB, over Shopify's 256 KB limit. Embedded data (such as images) accounts for "
-            f"{embedded / 1000:,.0f} KB: host those files and link to them instead.")
+    if size > MAX_SECTION_BYTES:
+        return (f"Even with any embedded images moved to theme files, the section is {size / 1000:,.0f} KB, "
+                "over Shopify's 256 KB limit.")
+    return None

@@ -1,4 +1,5 @@
 """Drives the real Streamlit script with a temporary .env and a fake client: no network, and the real .env is never read."""
+import base64
 import json
 import tempfile
 import unittest
@@ -230,3 +231,17 @@ class Import(Base):
         self.run_with_stale_fields(before)
         self.assertEqual(self.names(), ["New Title"] + ["new-title"] * 3)
         self.assert_browser_gets(["New Title"] + ["new-title"] * 3, skip=1)  # the title was typed in the browser
+
+    def test_oversized_images_are_listed_in_the_review(self):
+        image = base64.b64encode(b"\x89PNG" + b"x" * 250_000)
+        self.review()
+        self.assertEqual(len(self.at.dataframe), 0)
+        self.upload(b"<title>Big Sale</title><script>var i='data:image/png;base64," + image + b"'</script>", "big.html")
+        self.assertFalse(any("blocked" in e.value for e in self.at.error))
+        table = self.at.dataframe[0].value
+        self.assertRegex(table["File"][0], r"^assets/big-sale-[0-9a-f]{12}\.png$")
+        self.assertEqual(table["Size (bytes)"][0], 250_004)
+        self.assertTrue(any("inside scripts" in w.value for w in self.at.warning))
+        self.assertIn("asset_url", self.plan()[0])
+        self.button("Check for conflicts (read-only)").click().run()
+        self.assertIn(table["File"][0], self.client.variables["files"])

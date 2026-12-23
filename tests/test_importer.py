@@ -1,4 +1,6 @@
+import base64
 import copy
+import hashlib
 import json
 import unittest
 
@@ -10,6 +12,10 @@ TARGET = {"domain": "demo.myshopify.com", "theme": "gid://shopify/OnlineStoreThe
 PLAN = build("<p>x</p>", "sale", "sale-page", "Big Sale", "big-sale", "landing")
 SECTION, TEMPLATE, PAGE = "sections/sale.liquid", "templates/page.sale-page.json", "/pages/big-sale"
 ORDER = ["section", "template", "page"]
+IMAGES = [b"\x89PNG" + bytes([n]) * 120_000 for n in (1, 2)]
+BIG_PLAN = build("".join(f'<img src="data:image/png;base64,{base64.b64encode(i).decode()}">' for i in IMAGES),
+                 "sale", "sale-page", "Big Sale", "big-sale", "landing")
+ASSETS = [a["filename"] for a in BIG_PLAN["assets"]]
 
 
 class FakeStore:
@@ -29,8 +35,9 @@ class FakeStore:
     def graphql(self, query, v):
         if query == im.FILE_CREATE:
             (f,) = v["files"]
-            kind = "section" if f["filename"].startswith("sections/") else "template"
-            return {"themeFilesUpsert": {"userErrors": self.write(kind, lambda: self.files.update({f["filename"]: f["body"]["value"]}))}}
+            kind = {"assets": "image", "sections": "section", "templates": "template"}[f["filename"].split("/")[0]]
+            value = f["body"]["value"] if f["body"]["type"] == "TEXT" else base64.b64decode(f["body"]["value"])
+            return {"themeFilesUpsert": {"userErrors": self.write(kind, lambda: self.files.update({f["filename"]: value}))}}
         if query == im.PAGE_CREATE:
             new = {"id": "p1", **copy.deepcopy(v["page"])}
             errors = self.write("page", lambda: self.pages.append(new))
@@ -39,8 +46,8 @@ class FakeStore:
             raise ApiError("read timed out")
         if query == im.PAGE_QUERY:
             return {"page": next((p for p in self.pages if p["id"] == v["id"]), None)}
-        import hashlib
-        nodes = [{"filename": n, "checksumMd5": hashlib.md5(c.encode()).hexdigest(), "body": {"content": c}} for n, c in self.files.items() if n in v.get("files", ())]
+        assert len(v.get("files", ())) <= 50, "Shopify's limit"
+        nodes = [{"filename": n, "checksumMd5": hashlib.md5(c if isinstance(c, bytes) else c.encode()).hexdigest(), "body": {"content": c}} for n, c in self.files.items() if n in v.get("files", ())]
         errors = [{"code": c, "filename": "x"} for c in self.read_errors]
         return {"shop": {"myshopifyDomain": self.shop}, "pages": {"nodes": self.pages},
                 "theme": self.theme and {**self.theme, "files": {"nodes": nodes, "userErrors": errors}}}
@@ -189,3 +196,44 @@ class UncertainResult(unittest.TestCase):
         report = run(FakeStore({"template": then_blind}))
         self.assertEqual([r["status"] for r in report], [im.VERIFIED, im.UNKNOWN, im.SKIPPED])
         self.assertIn("read timed out", report[1]["detail"])
+
+
+class Images(unittest.TestCase):
+    def test_images_come_first_with_their_exact_bytes(self):
+        s = FakeStore()
+        report = run(s, BIG_PLAN)
+        self.assertEqual([(r["kind"], r["status"]) for r in report], [(k, im.VERIFIED) for k in ["image", "image", *ORDER]])
+        self.assertEqual([r["name"] for r in report[:2]], ASSETS)
+        self.assertEqual([s.files[n] for n in ASSETS], IMAGES)
+        self.assertIs(s.pages[0]["isPublished"], False)
+
+    def test_existing_image_name_stops_everything(self):
+        s = FakeStore(files=[ASSETS[1]])
+        with self.assertRaisesRegex(im.Refused, ASSETS[1]):
+            run(s, BIG_PLAN)
+        self.assertEqual((s.writes, s.files[ASSETS[1]]), ([], "old"))
+
+    def test_an_image_problem_stops_before_the_section(self):
+        def changed(store, apply):
+            apply()
+            store.files[ASSETS[0]] = b"recompressed"
+            return []
+        for fault, status in ((refuse, im.FAILED), (lost(False), im.UNKNOWN), (changed, im.MISMATCH)):
+            s = FakeStore({"image": fault})
+            self.assertEqual([r["status"] for r in run(s, BIG_PLAN)], [status] + [im.SKIPPED] * 4)
+            self.assertEqual(s.writes, ["image"])
+
+    def test_lost_response_for_a_stored_image(self):
+        s = FakeStore({"image": lost(True)})
+        self.assertEqual([r["status"] for r in run(s, BIG_PLAN)], [im.VERIFIED] * 5)
+        self.assertEqual(s.writes, ["image", "image", *ORDER])
+
+    def test_more_images_than_one_lookup_allows(self):
+        many = {**PLAN, "assets": [{"filename": f"assets/s-{i}.png", "base64": "AAAA", "size": 3, "in_script": False} for i in range(120)]}
+        self.assertEqual(statuses_of(run(FakeStore(), many)), {im.VERIFIED})
+        with self.assertRaises(im.Refused):
+            run(FakeStore(files=["assets/s-119.png"]), many)
+
+
+def statuses_of(report):
+    return {r["status"] for r in report}

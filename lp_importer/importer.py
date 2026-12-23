@@ -1,7 +1,8 @@
-"""The import itself: section, then template, then page. Each step is verified by reading it back before the next one starts.
+"""The import itself: images (if any), then section, template and page. Each step is verified by reading it back before the next one starts.
 
 Every write is sent once. Nothing is retried, overwritten or deleted; the report says what is really in the store.
 """
+import base64
 import hashlib
 import json
 import re
@@ -12,12 +13,11 @@ from .shopify import AccessDenied, ApiError, AuthError, ShopifyError
 
 MAX_TEMPLATE_BYTES = 512_000
 ELIGIBLE_ROLES = ("MAIN", "UNPUBLISHED", "DEVELOPMENT")  # Shopify restricts DEMO, LOCKED and ARCHIVED themes
-KINDS = ("section", "template", "page")
 VERIFIED, MISMATCH, FAILED, UNKNOWN, SKIPPED = "created and verified", "created, but different", "not created", "unknown", "not attempted"
 
 PREFLIGHT_QUERY = """query Preflight($theme: ID!, $files: [String!]!, $handle: String!) {
   shop { myshopifyDomain }
-  theme(id: $theme) { name role processing files(first: 10, filenames: $files) { nodes { filename } userErrors { code filename } } }
+  theme(id: $theme) { name role processing files(first: 50, filenames: $files) { nodes { filename } userErrors { code filename } } }
   pages(first: 10, query: $handle) { nodes { title handle } }
 }"""
 
@@ -46,7 +46,7 @@ class Refused(ShopifyError):
 
 
 def fingerprint(target, plan):
-    """Identifies one exact import: destination and all three resources."""
+    """Identifies one exact import: destination and all its resources."""
     return hashlib.sha256(json.dumps([target, plan], sort_keys=True).encode()).hexdigest()[:12]
 
 
@@ -61,7 +61,7 @@ def _files(data):
 
 
 def preflight(client, target, plan):
-    """Read-only. Raises unless all three resources can be created new on the reviewed destination."""
+    """Read-only. Raises unless every resource can be created new on the reviewed destination."""
     for kind, limit in (("section", MAX_SECTION_BYTES), ("template", MAX_TEMPLATE_BYTES)):
         if len(plan[kind]["content"].encode()) > limit:
             raise Refused(f"The {kind} is over Shopify's size limit.")
@@ -69,13 +69,14 @@ def preflight(client, target, plan):
         raise Refused("The page must be created as a draft.")
     stem, suffix = plan["section"]["filename"].removesuffix(".liquid"), plan["template"]["filename"].removesuffix(".json")
     layout, handle = f"layout/{target['layout']}.liquid", plan["page"]["handle"]
-    data = client.graphql(PREFLIGHT_QUERY, {
-        "theme": target["theme"], "handle": f'handle:"{handle}"',
-        "files": [stem + ".liquid", stem + ".json", suffix + ".json", suffix + ".liquid", layout]})
+    files = [layout, stem + ".liquid", stem + ".json", suffix + ".json", suffix + ".liquid", *(a["filename"] for a in plan["assets"])]
+    found = {}
+    for i in range(0, len(files), 50):  # Shopify looks up at most 50 names at once
+        data = client.graphql(PREFLIGHT_QUERY, {"theme": target["theme"], "handle": f'handle:"{handle}"', "files": files[i:i + 50]})
+        found |= _files(data)
     domain = data["shop"]["myshopifyDomain"]
     if not target["domain"] == client.domain == domain:
         raise Refused(f"The store changed since the review: reviewed {target['domain']}, now {domain}.")
-    found = _files(data)
     theme = data["theme"]
     if theme["role"] not in ELIGIBLE_ROLES:
         raise Refused(f"Shopify does not allow changes to this theme (role {theme['role']}).")
@@ -123,13 +124,14 @@ def _template_parts(text):
     return t.get("layout", "theme"), t["order"], {k: v["type"] for k, v in t["sections"].items()}
 
 
-def _file_problems(kind, content):
+def _file_problems(f):
     def problems(found):
-        if found["checksumMd5"] == hashlib.md5(content.encode()).hexdigest():
+        sent = base64.b64decode(f["base64"]) if "base64" in f else f["content"].encode()
+        if found["checksumMd5"] == hashlib.md5(sent).hexdigest():
             return []
-        if kind == "template":
+        if f["filename"].startswith("templates/"):
             try:
-                if _template_parts(found["body"]["content"]) == _template_parts(content):
+                if _template_parts(found["body"]["content"]) == _template_parts(f["content"]):
                     return []
             except (ValueError, KeyError, TypeError, AttributeError):
                 pass
@@ -139,7 +141,7 @@ def _file_problems(kind, content):
 
 def run_import(client, target, plan, wait=time.sleep):
     """target: {domain, theme, role, layout}; plan: from convert.build(). Raises when nothing was written; otherwise returns
-    [{kind, name, status, detail}] for all three resources, stopping at the first one that is not verified."""
+    [{kind, name, status, detail}] for every resource, stopping at the first one that is not verified."""
     preflight(client, target, plan)
     page, theme = plan["page"], target["theme"]
     page_id = None
@@ -149,14 +151,13 @@ def run_import(client, target, plan, wait=time.sleep):
             raise ApiError("Shopify returned no result.")
         return data[key]
 
-    def create_file(kind):
-        f = plan[kind]
-        return payload(client.graphql(FILE_CREATE, {"theme": theme, "files": [
-            {"filename": f["filename"], "body": {"type": "TEXT", "value": f["content"]}}]}), "themeFilesUpsert")["userErrors"]
+    def create_file(f):
+        body = {"type": "BASE64", "value": f["base64"]} if "base64" in f else {"type": "TEXT", "value": f["content"]}
+        return payload(client.graphql(FILE_CREATE, {"theme": theme, "files": [{"filename": f["filename"], "body": body}]}),
+                       "themeFilesUpsert")["userErrors"]
 
-    def read_file(kind):
-        name = plan[kind]["filename"]
-        return _files(client.graphql(FILE_QUERY, {"theme": theme, "files": [name]})).get(name)
+    def read_file(f):
+        return _files(client.graphql(FILE_QUERY, {"theme": theme, "files": [f["filename"]]})).get(f["filename"])
 
     def create_page():
         nonlocal page_id
@@ -173,12 +174,12 @@ def run_import(client, target, plan, wait=time.sleep):
     def page_problems(found):
         return [f"{k} is {found[k]!r}, expected {v!r}" for k, v in page.items() if found[k] != v]
 
-    steps = {k: (lambda k=k: create_file(k), lambda k=k: read_file(k), _file_problems(k, plan[k]["content"])) for k in KINDS[:2]}
-    steps["page"] = (create_page, read_page, page_problems)
-    names = {**{k: plan[k]["filename"] for k in KINDS[:2]}, "page": f"/pages/{page['handle']}"}
-    report = [{"kind": k, "name": names[k], "status": SKIPPED, "detail": ""} for k in KINDS]
-    for row in report:
-        row["status"], row["detail"] = _step(*steps[row["kind"]], wait)
+    files = [*(("image", a) for a in plan["assets"]), ("section", plan["section"]), ("template", plan["template"])]
+    steps = [(kind, f["filename"], (lambda f=f: create_file(f)), (lambda f=f: read_file(f)), _file_problems(f)) for kind, f in files]
+    steps.append(("page", f"/pages/{page['handle']}", create_page, read_page, page_problems))
+    report = [{"kind": kind, "name": name, "status": SKIPPED, "detail": ""} for kind, name, *_ in steps]
+    for row, (_, _, send, read, problems) in zip(report, steps):
+        row["status"], row["detail"] = _step(send, read, problems, wait)
         if row["status"] != VERIFIED:
             break
     return report

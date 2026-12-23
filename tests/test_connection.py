@@ -81,3 +81,14 @@ class Destination(unittest.TestCase):
             c.replies[CONFLICTS_QUERY] = {**reply, "pages": {"nodes": []}}
             with self.assertRaises(ApiError):
                 find_conflicts(c, "t", "s", "p", "h")
+
+    def test_images_are_checked_too_in_lookups_shopify_accepts(self):
+        c, asked = FakeClient(), []
+
+        def graphql(query, v):
+            asked.append(len(v["files"]))
+            return {**files(*[n for n in v["files"] if n == "assets/a-99.png"]), "pages": {"nodes": []}}
+        c.graphql = graphql
+        found = find_conflicts(c, "t", "s", "p", "h", [f"assets/a-{i}.png" for i in range(100)])
+        self.assertEqual(found, ["Theme file already exists: assets/a-99.png"])
+        self.assertEqual((sum(asked), max(asked)), (104, 50))

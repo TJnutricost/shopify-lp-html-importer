@@ -6,6 +6,8 @@ A local tool that turns one HTML file into three connected Shopify resources:
 2. a page template in that theme that loads the section,
 3. a Shopify page that uses the template, always created as a **draft**.
 
+If the page is over Shopify's 256 KB section limit, its embedded images are also added to the theme as files.
+
 It runs on your Mac in the browser. Nothing is written to Shopify until you review the result and confirm. It never overwrites, changes or deletes anything that already exists.
 
 ## Requirements
@@ -52,7 +54,7 @@ Shopify also requires an [exemption](https://shopify.dev/docs/api/admin-graphql/
 3. Add one `.html` file and read any warnings.
 4. Choose a theme and layout. The live theme is marked **🔴 LIVE THEME**.
 5. Check the page title, section name, template name and URL handle. They are suggested from the page title; your own edits are kept.
-6. Review the three resources and check for conflicts.
+6. Review the resources and check for conflicts.
 7. Tick the confirmation and press **Import to Shopify**.
 8. Preview the template in Shopify's theme editor. Publish the page in Shopify when it is ready.
 
@@ -64,15 +66,16 @@ After updating the importer, close it and start it again.
 - **Removed**, because the theme supplies them: the doctype, the `<html>`, `<head>` and `<body>` tags, and the head's `<title>`, `<meta>` and `<base>` tags.
 - **Moved:** attributes on `<body>`, such as a background color, go to a `<div>` around the content.
 - **Kept unchanged and in order:** all other markup, styles and scripts. `{{` and `{%` stay literal text.
-- **Blocked:** a section over Shopify's 256 KB limit. Large embedded images are the usual cause: host them and link to them.
+- **Over 256 KB:** Shopify rejects larger sections, so embedded (base64) images move to theme files named `assets/<section name>-<fingerprint>`. The stored files are exact copies of the originals. When Shopify serves them, it applies its usual image optimization (same resolution, lighter compression formats such as AVIF or WebP). Smaller pages are not changed this way.
+- **Blocked:** a section that is still over 256 KB after that.
 - **Warned about:** relative file paths, `http://` files, and CSS that also affects the theme's header and footer. Files loaded by JavaScript are not checked.
 
 The importer shows uploaded HTML as source text only. It never renders or runs it.
 
 ## How an import runs
 1. The store, theme, layout, names and sizes are checked again. If anything is off, nothing is written.
-2. The section is created and read back, then the template, then the page.
-3. It stops at the first resource it cannot verify and reports the real status of all three.
+2. Any images are created first, one at a time, then the section, the template and the page. Each is read back before the next.
+3. It stops at the first resource it cannot verify and reports the real status of every resource.
 
 Nothing is retried. If the connection drops, it looks for the resource instead of sending it again, and says "unknown" if it cannot tell. After a partial import, check Shopify and remove leftovers yourself, or import again under new names.
 
@@ -93,7 +96,11 @@ The tests are offline: they use a fake store and never read your `.env`.
 | File | Purpose |
 |---|---|
 | `lp_importer/app.py` | Browser interface |
-| `lp_importer/convert.py` | HTML conversion, names, and the three resources |
+| `lp_importer/convert.py` | HTML conversion, image extraction, names, and the resources to create |
 | `lp_importer/importer.py` | Checks, creation and verification |
 | `lp_importer/connection.py` | Connection check, layouts, conflicts |
 | `lp_importer/shopify.py` | Sign-in and API client, read-only unless asked otherwise |
+
+## Changes
+- **1.1.0:** pages over Shopify's 256 KB section limit can be imported. Their embedded images become theme files that are reviewed, conflict-checked and verified like everything else.
+- **1.0.0:** first release: import one HTML file as a section, a page template and a draft page.
