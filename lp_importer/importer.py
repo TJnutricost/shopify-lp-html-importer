@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import time
+import urllib.parse
 
 from .convert import MAX_SECTION_BYTES
 from .shopify import AccessDenied, ApiError, AuthError, ShopifyError
@@ -48,6 +49,16 @@ class Refused(ShopifyError):
 def fingerprint(target, plan):
     """Identifies one exact import: destination and all its resources."""
     return hashlib.sha256(json.dumps([target, plan], sort_keys=True).encode()).hexdigest()[:12]
+
+
+def editor_url(domain, theme_id, handle):
+    """The theme editor on that theme, published or not, with the page as its preview. Needs an admin sign-in."""
+    query = urllib.parse.urlencode({"previewPath": f"/pages/{handle}"})
+    return f"https://{domain}/admin/themes/{theme_id.rsplit('/', 1)[-1]}/editor?{query}"
+
+
+def admin_page_url(domain, page_id):
+    return f"https://{domain}/admin/pages/{page_id.rsplit('/', 1)[-1]}"
 
 
 def _files(data):

@@ -13,7 +13,7 @@ import streamlit as st
 from lp_importer import shopify
 from lp_importer.connection import find_conflicts, list_layouts, verify
 from lp_importer.convert import ConvertError, build, convert, extract_images, name_errors, size_error, slug
-from lp_importer.importer import ELIGIBLE_ROLES, SKIPPED, VERIFIED, fingerprint, run_import
+from lp_importer.importer import ELIGIBLE_ROLES, SKIPPED, VERIFIED, admin_page_url, editor_url, fingerprint, run_import
 
 S = st.session_state
 NAMES = {"title": "Page title", "section": "Section name", "template": "Template name", "handle": "URL handle"}
@@ -220,6 +220,11 @@ if done and done[0] == code:  # also stops a double click from importing twice
     report = done[1]
     if all(row["status"] == VERIFIED for row in report):
         st.success("Import complete. Everything was created and verified.")
+        # A handle Shopify changed is reported as a mismatch, so here the planned one is the final one.
+        st.link_button("Open in theme editor", editor_url(r["domain"], theme["id"], plan["page"]["handle"]))
+        st.link_button("Open page in Shopify", admin_page_url(r["domain"], report[-1]["detail"]))  # a verified page's detail is its id
+        st.caption("Both need a Shopify admin sign-in. The page is still hidden, so there is no storefront preview link, "
+                   "and the admin's own Preview button shows the live theme.")
     else:
         st.error("The import stopped early. Nothing was retried or removed. This is what is in the store:")
     for row in report:

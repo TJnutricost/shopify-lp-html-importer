@@ -56,7 +56,9 @@ Shopify also requires an [exemption](https://shopify.dev/docs/api/admin-graphql/
 5. Check the page title, section name, template name and URL handle. They are suggested from the page title; your own edits are kept.
 6. Review the resources and check for conflicts.
 7. Tick the confirmation and press **Import to Shopify**.
-8. Preview the template in Shopify's theme editor. Publish the page in Shopify when it is ready.
+8. After a fully verified import, press **Open in theme editor** or **Open page in Shopify** (both need a Shopify admin sign-in). Publish the page in Shopify when it is ready.
+
+There is no storefront preview link: the page is hidden, and Shopify's Admin API gives no preview URL for a page or a theme. The admin's own **Preview** button on the page shows the live theme.
 
 A page belongs to the whole store, not to one theme. Until its template is also on the live theme, a published page uses the live theme's default page template.
 

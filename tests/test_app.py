@@ -245,3 +245,47 @@ class Import(Base):
         self.assertIn("asset_url", self.plan()[0])
         self.button("Check for conflicts (read-only)").click().run()
         self.assertIn(table["File"][0], self.client.variables["files"])
+
+    def import_with(self, statuses=("created and verified",) * 3, **patch):
+        rows = [{"kind": k, "name": k, "status": s, "detail": ""} for k, s in zip(("section", "template", "page"), statuses)]
+        if rows[-1]["status"] == "created and verified":
+            rows[-1]["detail"] = "gid://shopify/Page/42"  # what the importer reports for a verified page
+        with mock.patch("lp_importer.importer.run_import", **(patch or {"return_value": rows})):
+            self.button("Import to Shopify").click().run()
+        self.assertFalse(self.at.exception)
+
+    def links(self):
+        return [(e.proto.label, e.proto.url) for e in self.at.get("link_button")]
+
+    def success_links(self, handle):
+        return [("Open in theme editor", f"https://demo.myshopify.com/admin/themes/7/editor?previewPath=%2Fpages%2F{handle}"),
+                ("Open page in Shopify", "https://demo.myshopify.com/admin/pages/42")]
+
+    def test_verified_import_links_to_the_imported_theme_and_handle(self):
+        self.ready()  # unpublished theme
+        self.field("handle").set_value("summer-offer").run()
+        self.at.checkbox[0].check().run()
+        self.assertEqual(self.links(), [])
+        self.import_with()
+        self.assertEqual(self.links(), self.success_links("summer-offer"))  # and no storefront link
+        self.assertIs(self.plan()[2]["isPublished"], False)
+        self.field("handle").set_value("other").run()  # no longer what was imported
+        self.assertEqual(self.links(), [])
+
+    def test_live_theme_gets_the_same_two_links(self):
+        self.review()
+        self.at.checkbox[0].check().run()
+        self.import_with()
+        self.assertEqual(self.links(), self.success_links("big-sale"))
+
+    def test_no_links_unless_everything_is_verified(self):
+        for status in ("created, but different", "not created", "unknown", "not attempted"):
+            with self.subTest(status):
+                self.setUp()
+                self.ready()
+                self.import_with(("created and verified", "created and verified", status))
+                self.assertEqual(self.links(), [])
+        self.setUp()
+        self.ready()
+        self.import_with(side_effect=shopify.ApiError("Already exists"))
+        self.assertEqual(self.links(), [])
